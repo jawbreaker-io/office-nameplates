@@ -34,12 +34,21 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+# Build from Git's list of files, plus uncommitted changes, and not from the folder:
+# files Git ignores, such as .DS_Store in public/, would otherwise be published. A
+# temporary index leaves the real one alone.
+export_files() (
+  export GIT_INDEX_FILE="$work/index"
+  git read-tree HEAD
+  git add -A
+  git archive "$(git write-tree)"
+)
 # The published image is linux/amd64, so build that on every machine. The source
 # label links the image to this repo on GitHub.
-"${docker[@]}" buildx build --load --platform linux/amd64 --provenance=false \
+export_files | "${docker[@]}" buildx build --load --platform linux/amd64 --provenance=false \
   --label org.opencontainers.image.source=https://github.com/jawbreaker-io/office-nameplates \
   --label "org.opencontainers.image.revision=$commit" \
-  -t "$image" .
+  -t "$image" -
 
 step "Docker image: serves"
 "${docker[@]}" run -d --platform linux/amd64 --name "$container" -p 127.0.0.1::80 "$image" >/dev/null
