@@ -25,25 +25,36 @@ docker=(docker)
 docker info >/dev/null 2>&1 || docker=(sudo -n docker)
 "${docker[@]}" info >/dev/null 2>&1 || fail "the Docker daemon is not running"
 
+# The checks run code from npm packages. Keep the token out of their environment,
+# and stay signed out of ghcr.io while they run, because a login is saved on disk.
+token="${GHCR_TOKEN:-}"
+unset GHCR_TOKEN
+
 image="office-nameplates-deploy:$$"
-logged_in=
+sign_in() {
+  [ -n "$token" ] || return 0
+  printf %s "$token" | "${docker[@]}" login ghcr.io -u jawbreaker-io --password-stdin >/dev/null 2>&1 ||
+    fail "ghcr.io refused GHCR_TOKEN"
+}
+sign_out() {
+  [ -z "$token" ] || "${docker[@]}" logout ghcr.io >/dev/null 2>&1
+}
 cleanup() {
   "${docker[@]}" image rm "$image" >/dev/null 2>&1 || true
-  [ -z "$logged_in" ] || "${docker[@]}" logout ghcr.io >/dev/null 2>&1 || true
+  sign_out || true
 }
 trap cleanup EXIT
 
 # Find a missing or expired token before the checks, not after them.
-if [ -n "${GHCR_TOKEN:-}" ]; then
-  printf %s "$GHCR_TOKEN" | "${docker[@]}" login ghcr.io -u jawbreaker-io --password-stdin >/dev/null 2>&1 ||
-    fail "ghcr.io refused GHCR_TOKEN"
-  logged_in=1
-elif ! grep -qsF '"ghcr.io"' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"; then
+if [ -z "$token" ] && ! grep -qsF '"ghcr.io"' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"; then
   fail "set GHCR_TOKEN or run: docker login ghcr.io"
 fi
+sign_in
+sign_out || fail "could not sign out of ghcr.io before the checks"
 
 CHECK_IMAGE="$image" scripts/check
 require_main
+sign_in
 
 sha_tag="sha-${commit:0:7}"
 for tag in "$sha_tag" latest; do
