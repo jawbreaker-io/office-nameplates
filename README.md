@@ -43,6 +43,13 @@ npm test
 npm run lint
 ```
 
+### Check and deploy
+
+```bash
+scripts/check    # everything a change must pass before it merges
+scripts/deploy   # publish main's image to GHCR
+```
+
 ## Docker
 
 ### Build the image

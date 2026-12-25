@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Publishes main to ghcr.io/jawbreaker-io/office-nameplates, as `latest` and
+# `sha-<commit>`. Runs scripts/check first and pushes the image it tested. Needs
+# GHCR_TOKEN, a classic GitHub token with write:packages, or an earlier
+# `docker login ghcr.io`. Never prompts.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export GIT_TERMINAL_PROMPT=0
+
+repo=ghcr.io/jawbreaker-io/office-nameplates
+fail() { echo "deploy: $*" >&2; exit 1; }
+
+commit="$(git rev-parse HEAD)"
+require_main() {
+  [ -z "$(git status --porcelain)" ] || fail "the checkout has uncommitted changes"
+  [ "$(git rev-parse HEAD)" = "$commit" ] || fail "the checkout moved off $commit"
+  local main
+  main="$(git ls-remote origin refs/heads/main | cut -f 1)"
+  [ "$main" = "$commit" ] || fail "HEAD is $commit but origin/main is ${main:-unreadable}"
+}
+require_main
+
+# In an Amp orb only root can reach the Docker daemon.
+docker=(docker)
+docker info >/dev/null 2>&1 || docker=(sudo -n docker)
+"${docker[@]}" info >/dev/null 2>&1 || fail "the Docker daemon is not running"
+
+image="office-nameplates-deploy:$$"
+logged_in=
+cleanup() {
+  "${docker[@]}" image rm "$image" >/dev/null 2>&1 || true
+  [ -z "$logged_in" ] || "${docker[@]}" logout ghcr.io >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Find a missing or expired token before the checks, not after them.
+if [ -n "${GHCR_TOKEN:-}" ]; then
+  printf %s "$GHCR_TOKEN" | "${docker[@]}" login ghcr.io -u jawbreaker-io --password-stdin >/dev/null 2>&1 ||
+    fail "ghcr.io refused GHCR_TOKEN"
+  logged_in=1
+elif ! grep -qsF '"ghcr.io"' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"; then
+  fail "set GHCR_TOKEN or run: docker login ghcr.io"
+fi
+
+CHECK_IMAGE="$image" scripts/check
+require_main
+
+sha_tag="sha-${commit:0:7}"
+for tag in "$sha_tag" latest; do
+  "${docker[@]}" tag "$image" "$repo:$tag"
+  "${docker[@]}" push "$repo:$tag"
+done
+
+for tag in "$sha_tag" latest; do
+  published="$("${docker[@]}" buildx imagetools inspect "$repo:$tag" \
+    --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}')"
+  [ "$published" = "$commit" ] || fail "$repo:$tag holds ${published:-an unknown commit}, not $commit"
+done
+printf '\nPublished %s as %s:latest and :%s.\n' "$commit" "$repo" "$sha_tag"

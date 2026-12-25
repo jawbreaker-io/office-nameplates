@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Every check a change must pass before it merges. This repo does not use GitHub
+# Actions; run this instead. It needs Node 22+ and Docker with buildx, and stops
+# at the first failure. scripts/deploy sets CHECK_IMAGE to keep the tested image
+# under that name.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() { printf '\n==> %s\n' "$*"; }
+fail() { echo "check: $*" >&2; exit 1; }
+
+for tool in node npm docker curl; do
+  command -v "$tool" >/dev/null || fail "$tool is not installed"
+done
+# In an Amp orb only root can reach the Docker daemon.
+docker=(docker)
+docker info >/dev/null 2>&1 || docker=(sudo -n docker)
+"${docker[@]}" info >/dev/null 2>&1 || fail "the Docker daemon is not running"
+"${docker[@]}" buildx version >/dev/null 2>&1 || fail "docker buildx is not installed"
+
+step "Install, lint, test"
+npm ci --no-audit --no-fund
+npm run lint
+npm test
+
+step "Docker image: build"
+commit="$(git rev-parse HEAD)"
+image="${CHECK_IMAGE:-office-nameplates-check:$$}"
+container="office-nameplates-check-$$"
+work="$(mktemp -d)"
+cleanup() {
+  "${docker[@]}" rm -f "$container" >/dev/null 2>&1 || true
+  [ -n "${CHECK_IMAGE:-}" ] || "${docker[@]}" image rm "$image" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+# Build from Git's list of files, plus uncommitted changes, and not from the folder:
+# files Git ignores, such as .DS_Store in public/, would otherwise be published. A
+# temporary index leaves the real one alone.
+export_files() (
+  export GIT_INDEX_FILE="$work/index"
+  git read-tree HEAD
+  git add -A
+  git archive "$(git write-tree)"
+)
+# The published image is linux/amd64, so build that on every machine. The source
+# label links the image to this repo on GitHub.
+export_files | "${docker[@]}" buildx build --load --platform linux/amd64 --provenance=false \
+  --label org.opencontainers.image.source=https://github.com/jawbreaker-io/office-nameplates \
+  --label "org.opencontainers.image.revision=$commit" \
+  -t "$image" -
+
+step "Docker image: serves"
+"${docker[@]}" run -d --platform linux/amd64 --name "$container" -p 127.0.0.1::80 "$image" >/dev/null
+smoke_fail() {
+  "${docker[@]}" logs "$container" >&2 || true
+  fail "image: $*"
+}
+address="$("${docker[@]}" port "$container" 80/tcp 2>/dev/null | head -n 1 || true)"
+[ -n "$address" ] || smoke_fail "the container stopped"
+url="http://$address"
+for _ in $(seq 1 30); do
+  curl -fs -o "$work/page.html" "$url/" && break
+  sleep 1
+done
+grep -qsF '<div id="root">' "$work/page.html" || smoke_fail "the page is not served"
+# A missing file falls back to the page, so check types and not only statuses.
+type_of() { curl -fs -o /dev/null -w '%{content_type}' "$url$1"; }
+bundle="$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' "$work/page.html" | head -n 1)"
+[ -n "$bundle" ] || smoke_fail "the page names no bundle"
+[[ "$(type_of "$bundle")" == *javascript* ]] || smoke_fail "$bundle is not served"
+[ "$(type_of /manifold.wasm)" = application/wasm ] || smoke_fail "/manifold.wasm is not served as WASM"
+
+if [ -n "$(git status --porcelain)" ]; then
+  printf '\nAll checks passed on %s plus uncommitted changes.\n' "$commit"
+else
+  printf '\nAll checks passed on %s.\n' "$commit"
+fi
